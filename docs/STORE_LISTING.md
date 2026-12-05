@@ -8,7 +8,7 @@ Ficha lista para copiar y pegar al publicar en **[store.kde.org](https://store.k
 
 * **Product Name:** `Plasma Bonsai Assistant`
 * **Category:** `Plasma 6 Applets` *(⚠️ IMPORTANTE: Seleccionar categoría Plasma 6, no Plasma 5)*
-* **Version:** `1.2.1`
+* **Version:** `1.3.0`
 * **License:** `MIT`
 * **Homepage / Source Code:** `https://github.com/Canx/plasma-bonsai`
 * **Tags:** `ai`, `ollama`, `litellm`, `openai`, `assistant`, `plasma 6`, `local ai`, `offline`, `voice`, `qml`
@@ -20,7 +20,17 @@ Ficha lista para copiar y pegar al publicar en **[store.kde.org](https://store.k
 
 ---
 
-## 🆕 Changelog v1.2.1 (para el campo "Changelog" de KDE Store)
+## 🆕 Changelog v1.3.0 (para el campo "Changelog" de KDE Store)
+
+```text
+Added dedicated YouTube search & playback tool (play_youtube): ask Bonsai to play a video ("Play lofi hip hop on YouTube") to open the top matching video directly in your default web browser, or search ("Search KDE Plasma 6 videos on YouTube") to get a clickable list of results.
+Zero external dependencies required: resolves video IDs using yt-dlp if installed, falling back to lightweight standard-library HTTP parsing and finally to a direct YouTube search page.
+Supports direct YouTube URLs (youtube.com/watch, youtu.be, shorts, live, playlists) and updated EN/ES system prompts for reliable tool triggering on local models.
+```
+
+---
+
+## 🆕 Changelog v1.2.1 (histórico)
 
 ```text
 Unified OpenAI-compatible API (/v1/models & /v1/chat/completions SSE): works seamlessly with local Ollama as well as remote LiteLLM, vLLM, OpenRouter, LM Studio, and OpenAI servers with optional Bearer API Key authentication.
@@ -63,6 +73,7 @@ Real-time SSE token streaming, rich text rendering, quick copy button, pinned wi
 • Chained Tool Loop: Bonsai inspects tool results and chains multiple actions automatically (e.g. search a file → read it → summarize it)
 • Screen Brightness: Adjust or set exact percentage ("Set brightness to 60%")
 • Audio & Media (MPRIS2): Adjust volume, mute/unmute, and control Spotify, VLC, Elisa, or browser playback
+• YouTube Search & Playback: Play YouTube videos directly in your default browser or list top search results without needing an API key
 • Clipboard (Klipper): Read, summarize, or update clipboard and mouse selection
 • Wallpaper: Change Plasma wallpaper on demand
 • Application Launcher: Open terminal, browser, Dolphin, text editor, etc.

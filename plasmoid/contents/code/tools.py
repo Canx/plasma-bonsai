@@ -1290,6 +1290,284 @@ def control_media(action="status", player=None):
         return {"success": False, "error": str(e)}
     return {"success": True, "action": action, **_mpris_snapshot(chosen["service"])}
 
+# -------------------------------------------------------------
+# Búsqueda y Reproducción de Vídeos en YouTube (Navegador)
+# -------------------------------------------------------------
+YOUTUBE_URL_RE = re.compile(
+    r"^https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?[^\s]*v=|shorts/|live/|embed/|playlist\?[^\s]*list=)|youtu\.be/)[^\s]+$",
+    re.IGNORECASE,
+)
+
+def _is_youtube_url(text):
+    s = (text or "").strip()
+    if YOUTUBE_URL_RE.match(s):
+        return s
+    return None
+
+def _open_url(url):
+    opener = get_bin(["kde-open", "kde-open5", "xdg-open"]) or "xdg-open"
+    subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return opener
+
+def _format_duration(seconds):
+    if seconds is None:
+        return ""
+    try:
+        total = int(round(float(seconds)))
+    except Exception:
+        return ""
+    if total <= 0:
+        return ""
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+def _search_youtube_ytdlp(query, limit=5):
+    ytdlp = get_bin(["yt-dlp"])
+    if not ytdlp:
+        return None
+    try:
+        out = subprocess.check_output(
+            [ytdlp, "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{limit}:{query}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        results = []
+        seen = set()
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except Exception:
+                continue
+            vid = item.get("id")
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            url = item.get("webpage_url") or item.get("url") or f"https://www.youtube.com/watch?v={vid}"
+            if not url.startswith("http"):
+                url = f"https://www.youtube.com/watch?v={vid}"
+            duration = item.get("duration_string") or _format_duration(item.get("duration"))
+            results.append({
+                "id": vid,
+                "title": item.get("title") or vid,
+                "channel": item.get("channel") or item.get("uploader") or "",
+                "duration": duration,
+                "url": url,
+            })
+            if len(results) >= limit:
+                break
+        return results
+    except Exception:
+        return None
+
+def _extract_yt_text(obj):
+    if not isinstance(obj, dict):
+        return ""
+    if "simpleText" in obj:
+        return str(obj["simpleText"])
+    runs = obj.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(r.get("text", "")) for r in runs if isinstance(r, dict))
+    return ""
+
+def _parse_yt_initial_data(html, limit=5):
+    results = []
+    seen = set()
+
+    # 1. Extraer y recorrer el JSON embebido ytInitialData
+    markers = ("var ytInitialData =", "window[\"ytInitialData\"] =", "ytInitialData =")
+    data = None
+    for marker in markers:
+        idx = html.find(marker)
+        if idx == -1:
+            continue
+        brace = html.find("{", idx + len(marker))
+        if brace == -1:
+            continue
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html, brace)
+            break
+        except Exception:
+            continue
+
+    if isinstance(data, dict):
+        stack = [data]
+        while stack and len(results) < limit:
+            node = stack.pop()
+            if isinstance(node, dict):
+                if "videoRenderer" in node and isinstance(node["videoRenderer"], dict):
+                    vr = node["videoRenderer"]
+                    vid = vr.get("videoId")
+                    if isinstance(vid, str) and len(vid) == 11 and vid not in seen:
+                        seen.add(vid)
+                        title = _extract_yt_text(vr.get("title")) or vid
+                        channel = _extract_yt_text(vr.get("ownerText")) or _extract_yt_text(vr.get("longBylineText"))
+                        duration = _extract_yt_text(vr.get("lengthText"))
+                        results.append({
+                            "id": vid,
+                            "title": title,
+                            "channel": channel,
+                            "duration": duration,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                        })
+                    continue
+                for v in reversed(list(node.values())):
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(node, list):
+                for item in reversed(node):
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+
+    # 2. Fallback ligero por regex si YouTube cambia la envoltura JSON
+    if not results:
+        for vid in re.findall(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', html):
+            if vid not in seen:
+                seen.add(vid)
+                results.append({
+                    "id": vid,
+                    "title": f"YouTube ({vid})",
+                    "channel": "",
+                    "duration": "",
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                })
+            if len(results) >= limit:
+                break
+
+    return results
+
+def _search_youtube_http(query, limit=5):
+    import urllib.parse
+    import urllib.request
+
+    search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
+    accept_lang = "en-US,en;q=0.9" if BONSAI_LANG == "en" else "es-ES,es;q=0.9,en;q=0.8"
+    req = urllib.request.Request(
+        search_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "Accept-Language": accept_lang,
+            "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVzIAEaBgiA_LyaBg; CONSENT=PENDING+987",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        return _parse_yt_initial_data(html, limit=limit)
+    except Exception:
+        return []
+
+def search_youtube(query, limit=5):
+    results = _search_youtube_ytdlp(query, limit=limit)
+    if results:
+        return results
+    return _search_youtube_http(query, limit=limit)
+
+def play_youtube(query, action="play", limit=5):
+    """Busca o abre directamente un vídeo de YouTube en el navegador predeterminado."""
+    import urllib.parse
+
+    if not query or not isinstance(query, str) or not query.strip():
+        return {"success": False, "error": tr("Please provide a video query or YouTube URL.", "Indica qué vídeo buscar o una URL de YouTube.")}
+
+    q = query.strip()
+    act_raw = (action or "play").lower().strip()
+    act = "search" if act_raw in ("search", "buscar", "list", "listar", "find") else "play"
+    try:
+        lim = max(1, min(10, int(limit)))
+    except Exception:
+        lim = 5
+
+    direct_url = _is_youtube_url(q)
+    if direct_url:
+        if act == "play":
+            try:
+                _open_url(direct_url)
+                return {
+                    "success": True,
+                    "action": "play",
+                    "url": direct_url,
+                    "message": tr(f"Opening YouTube video: {direct_url}", f"Abriendo vídeo de YouTube: {direct_url}"),
+                }
+            except Exception as e:
+                return {"success": False, "error": str(e)}
+        return {
+            "success": True,
+            "action": "search",
+            "found": 1,
+            "results": [{"id": "", "title": direct_url, "channel": "", "duration": "", "url": direct_url}],
+            "message": f"1. [{direct_url}]({direct_url})",
+        }
+
+    search_limit = 1 if act == "play" else lim
+    results = search_youtube(q, limit=search_limit)
+
+    if act == "play":
+        if results:
+            top = results[0]
+            try:
+                _open_url(top["url"])
+            except Exception as e:
+                return {"success": False, "error": str(e)}
+            meta_parts = [p for p in (top.get("channel"), top.get("duration")) if p]
+            suffix = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+            return {
+                "success": True,
+                "action": "play",
+                "video": top,
+                "url": top["url"],
+                "title": top["title"],
+                "channel": top.get("channel", ""),
+                "message": tr(
+                    f"▶️ Playing on YouTube: {top['title']}{suffix}",
+                    f"▶️ Reproduciendo en YouTube: {top['title']}{suffix}",
+                ),
+            }
+
+        fallback_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(q)
+        try:
+            _open_url(fallback_url)
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+        return {
+            "success": True,
+            "action": "play",
+            "fallback": True,
+            "url": fallback_url,
+            "message": tr(
+                f"Opened YouTube search for '{q}'",
+                f"Abierta búsqueda de YouTube para '{q}'",
+            ),
+        }
+
+    if not results:
+        return {
+            "success": False,
+            "found": 0,
+            "message": tr(
+                f"No YouTube videos found for '{q}'.",
+                f"No se encontraron vídeos en YouTube para '{q}'.",
+            ),
+        }
+
+    lines = []
+    for idx, r in enumerate(results, 1):
+        meta = [p for p in (r.get("channel"), r.get("duration")) if p]
+        meta_str = f" — {' · '.join(meta)}" if meta else ""
+        lines.append(f"{idx}. [{r['title']}]({r['url']}){meta_str}")
+    header = tr(f"YouTube results for '{q}':\n", f"Resultados de YouTube para '{q}':\n")
+    return {
+        "success": True,
+        "action": "search",
+        "found": len(results),
+        "results": results,
+        "message": header + "\n".join(lines),
+    }
+
 def get_tool_definitions(lang=None):
     use_lang = lang if lang else BONSAI_LANG
     is_en = (use_lang == "en")
@@ -1515,6 +1793,32 @@ def get_tool_definitions(lang=None):
         {
             "type": "function",
             "function": {
+                "name": "play_youtube",
+                "description": "Search or play a YouTube video directly in the default web browser. Use action='play' (default) to immediately open the top matching video, or action='search' to list results." if is_en else "Busca o reproduce un vídeo de YouTube directamente en el navegador predeterminado. Usa action='play' (por defecto) para abrir al instante el primer vídeo que coincida, o action='search' para listar opciones.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search terms or direct YouTube URL (e.g. 'lofi hip hop radio', 'https://youtu.be/...')" if is_en else "Términos de búsqueda o URL directa de YouTube (ej: 'música lo-fi para estudiar', 'https://youtu.be/...')"
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["play", "search"],
+                            "description": "Action: 'play' (open top video directly, default) or 'search' (return a list of videos)" if is_en else "Acción: 'play' (abrir el primer vídeo directamente, por defecto) o 'search' (devolver lista de vídeos)"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of results when action is 'search' (default 5, max 10)" if is_en else "Número máximo de resultados si action es 'search' (por defecto 5, máx 10)"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "manage_clipboard",
                 "description": "Read, check history, copy new text, or clear the system clipboard (KDE Klipper) and mouse selection." if is_en else "Lee el contenido, consulta el historial, copia nuevo texto o limpia el portapapeles de KDE Plasma (Klipper) y la selección de texto en pantalla.",
                 "parameters": {
@@ -1578,6 +1882,11 @@ def execute_tool(name, args):
         return create_folder(path)
     elif name in ["control_media", "media_control", "mpris"]:
         return control_media(args.get("action", "status"), args.get("player"))
+    elif name in ["play_youtube", "youtube", "search_youtube", "open_youtube", "watch_youtube"]:
+        q = args.get("query") or args.get("url") or args.get("video") or args.get("search") or args.get("q") or ""
+        default_act = "search" if name == "search_youtube" else "play"
+        act = args.get("action") or default_act
+        return play_youtube(q, action=act, limit=args.get("limit", 5))
     elif name == "control_brightness":
         act = args.get("action")
         if act == "get":
@@ -1629,6 +1938,10 @@ if __name__ == "__main__":
     elif cmd == "open_file":
         path = sys.argv[2] if len(sys.argv) >= 3 else ""
         print(json.dumps(open_file(path)))
+    elif cmd == "youtube":
+        query = sys.argv[2] if len(sys.argv) >= 3 else ""
+        action = sys.argv[3] if len(sys.argv) >= 4 else "play"
+        print(json.dumps(play_youtube(query, action=action)))
     elif cmd == "read_file":
         path = sys.argv[2] if len(sys.argv) >= 3 else ""
         print(json.dumps(read_file_content(path)))
